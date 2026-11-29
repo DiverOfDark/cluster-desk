@@ -348,6 +348,7 @@ impl Backend {
         let ctx = self.ctx.clone();
         let demo = self.demo.clone();
         std::thread::spawn(move || {
+            let sample = source == Source::Sample;
             let reply = match source {
                 Source::Sample => run_sample(&demo, generation, &job),
                 Source::Context(c) if matches!(job, Job::VolumeStats { .. }) => {
@@ -391,9 +392,28 @@ impl Backend {
                     }
                 }
             };
+            if !sample {
+                release_freed_memory();
+            }
             let _ = tx.send(reply);
             ctx.request_repaint();
         });
+    }
+}
+
+/// Hand memory freed by a finished job back to the OS. A list parse briefly takes several
+/// copies of kubectl's answer (hundreds of MB on big clusters); glibc keeps that in the job
+/// thread's arena once freed, and with a new thread per job the arenas added up to GBs.
+fn release_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: malloc_trim only returns unused heap pages to the OS; it is thread-safe.
+        unsafe {
+            malloc_trim(0);
+        }
     }
 }
 
