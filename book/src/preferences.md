@@ -43,9 +43,13 @@ No screen uses Helm yet.
 ### Where sign-in programs are found
 
 Clusters that sign in through a plugin need that program on the `PATH`. Apps started from a desktop
-launcher often get a shorter `PATH` than your terminal, so add the folders here with *Add folder*.
+launcher often get a shorter `PATH` than your terminal. On Linux and macOS, Cluster Desk therefore
+asks your login shell (`$SHELL -l -i`) for its environment at startup. kubectl and sign-in plugins
+then get the same `PATH`, `KUBECONFIG`, `AWS_PROFILE` and so on as in a terminal. If a program
+is still not found, add its folder here with *Add folder*.
 
-Searched automatically when present: `~/.krew/bin`, `~/.local/bin`, `~/go/bin`, `~/bin`, `/usr/local/bin`.
+Searched automatically when present: `~/.krew/bin`, `~/.local/bin`, `~/go/bin`, `~/bin`, `/usr/local/bin`,
+`/opt/homebrew/bin`, `/home/linuxbrew/.linuxbrew/bin`, `~/.nix-profile/bin`, mise and asdf shims, `/snap/bin`.
 
 ### Clusters and how they sign in
 

@@ -30,6 +30,11 @@ fn main() -> eframe::Result<()> {
         match a.as_str() {
             "--screenshot" => screenshot = args.next().map(PathBuf::from),
             s if s.starts_with("--screenshot=") => screenshot = Some(PathBuf::from(&s["--screenshot=".len()..])),
+            "--print-env" => {
+                // Run by the login shell to report its environment (settings::login_env).
+                settings::print_env();
+                return Ok(());
+            }
             "--help" | "-h" => {
                 println!("kubelens [--screenshot <file.png>]");
                 return Ok(());
@@ -44,6 +49,11 @@ fn main() -> eframe::Result<()> {
         return headless_screenshot(path, size);
     }
     desktop::integrate();
+    // Read the login shell's PATH and variables while the window opens, so the first kubectl
+    // call finds Homebrew, mise or nix tools and sign-in plugins (settings::login_env).
+    std::thread::spawn(|| {
+        settings::login_env();
+    });
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Cluster Desk")

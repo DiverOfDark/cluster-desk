@@ -164,10 +164,11 @@ pub fn settings_file_path() -> String {
 // ------------------------------------------------------------------ environment for kubectl
 
 /// PATH for kubectl, helm and credential plugins: the person's extra folders and the folder of
-/// downloaded tools, then the inherited PATH, then common places credential plugins are
-/// installed to (only those that exist). The common places come last so they only fill in for
-/// a short desktop-launch PATH: a plugin found on the inherited PATH wins, as in a terminal,
-/// instead of an older copy of it in one of those folders.
+/// downloaded tools, then the PATH a terminal would have (the login shell's, see `login_env`,
+/// followed by any inherited folders it lacks), then common places tools and credential
+/// plugins are installed to (only those that exist). The common places come last so they only
+/// fill in when even the login shell's PATH misses them: a plugin found on the PATH wins, as in
+/// a terminal, instead of an older copy of it in one of those folders.
 pub fn path_value() -> String {
     let s = get();
     let sep = if cfg!(windows) { ";" } else { ":" };
@@ -177,20 +178,147 @@ pub fn path_value() -> String {
         dirs.push(helm_dir);
     }
     let inherited: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-    let mut out: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
-    if let Ok(p) = std::env::var("PATH") {
-        if !p.is_empty() {
-            out.push(p);
+    let login: Vec<PathBuf> = login_env().get("PATH").map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
+    let common = [
+        "~/.krew/bin",
+        "~/.local/bin",
+        "~/go/bin",
+        "~/bin",
+        "/usr/local/bin",
+        "/opt/homebrew/bin",
+        "/home/linuxbrew/.linuxbrew/bin",
+        "~/.linuxbrew/bin",
+        "~/.nix-profile/bin",
+        "/nix/var/nix/profiles/default/bin",
+        "/run/current-system/sw/bin",
+        "~/.local/share/mise/shims",
+        "~/.asdf/shims",
+        "~/.rd/bin",
+        "/snap/bin",
+    ];
+    let common: Vec<PathBuf> = common.iter().map(|c| expand(c)).filter(|p| p.is_dir()).collect();
+    merge_paths(&[&dirs, &login, &inherited, &common]).iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(sep)
+}
+
+/// The folders of each list in order, each folder once (the first place it appears wins).
+fn merge_paths(lists: &[&[PathBuf]]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for d in lists.iter().flat_map(|l| l.iter()) {
+        if !d.as_os_str().is_empty() && !out.contains(d) {
+            out.push(d.clone());
         }
     }
-    for c in ["~/.krew/bin", "~/.local/bin", "~/go/bin", "~/bin", "/usr/local/bin", "/opt/homebrew/bin"] {
-        let p = expand(c);
-        if p.is_dir() && !dirs.contains(&p) && !inherited.contains(&p) {
-            out.push(p.display().to_string());
-            dirs.push(p);
+    out
+}
+
+/// An environment variable as a terminal would see it: the app's own, else the login shell's.
+pub fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty()).or_else(|| login_env().get(name).filter(|v| !v.is_empty()).cloned())
+}
+
+// ------------------------------------------------------------------ login-shell environment
+
+const ENV_START: &str = "\u{1e}CLUSTER-DESK-ENV-START\u{1e}";
+const ENV_END: &str = "\u{1e}CLUSTER-DESK-ENV-END\u{1e}";
+
+/// `cluster-desk --print-env`: the environment as JSON between markers, for `login_env`. The
+/// login shell runs this rather than `env`, so the output parses the same whatever the shell
+/// (bash, zsh, fish…) and whatever startup files print around it.
+pub fn print_env() {
+    let env: HashMap<String, String> =
+        std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = write!(out, "{ENV_START}{}{ENV_END}", serde_json::to_string(&env).unwrap_or_default());
+    let _ = out.flush();
+}
+
+fn parse_print_env(out: &str) -> Option<HashMap<String, String>> {
+    let start = out.find(ENV_START)? + ENV_START.len();
+    let end = start + out[start..].find(ENV_END)?;
+    serde_json::from_str(&out[start..end]).ok()
+}
+
+/// Variables the login shell sets that say nothing about the person's tools.
+const SHELL_ONLY: &[&str] = &["PWD", "OLDPWD", "SHLVL", "_", "CLUSTER_DESK_SELF"];
+
+/// The environment the person's login shell sets up, read once (Unix; empty elsewhere and
+/// when started from a terminal, whose environment already is that). An app started from a
+/// desktop menu, a dock, an AppImage manager or Steam inherits the session's environment
+/// instead, which lacks what shell startup files add: Homebrew, mise/asdf shims, nix profiles,
+/// an exported KUBECONFIG or AWS_PROFILE. kubectl and its sign-in plugins (oidc-login, aws,
+/// gke-gcloud-auth-plugin) need those. Blocks the first caller until the shell answers (at
+/// most a few seconds); `main` starts it on a background thread at launch.
+pub fn login_env() -> &'static HashMap<String, String> {
+    static ENV: OnceLock<HashMap<String, String>> = OnceLock::new();
+    ENV.get_or_init(|| {
+        let mut env = read_login_env().unwrap_or_default();
+        env.retain(|k, _| !SHELL_ONLY.contains(&k.as_str()));
+        env
+    })
+}
+
+#[cfg(not(unix))]
+fn read_login_env() -> Option<HashMap<String, String>> {
+    None
+}
+
+#[cfg(unix)]
+fn read_login_env() -> Option<HashMap<String, String>> {
+    use std::io::IsTerminal;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    if std::io::stdin().is_terminal() {
+        return None;
+    }
+    let me = std::env::current_exe().ok()?;
+    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
+    // An interactive login shell reads the same startup files as a terminal tab: bash needs
+    // -l for ~/.bash_profile and /etc/profile.d, zsh needs -i for ~/.zshrc. The path to this
+    // program goes in a variable so it needs no quoting for whichever shell this is.
+    let mut child = std::process::Command::new(&shell)
+        .args(["-l", "-i", "-c", "\"$CLUSTER_DESK_SELF\" --print-env"])
+        .env("CLUSTER_DESK_SELF", &me)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        // Its own process group, so job control in the interactive shell leaves ours alone.
+        .process_group(0)
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    // Read until the end marker rather than to the end of the pipe: an agent or daemon started
+    // by a startup file may keep the pipe open long after the shell has exited.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = stdout.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if String::from_utf8_lossy(&buf).contains(ENV_END) {
+                break;
+            }
+        }
+        let _ = tx.send(buf);
+    });
+    let out = rx.recv_timeout(Duration::from_secs(5)).ok();
+    match child.try_wait() {
+        Ok(Some(_)) => {}
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
-    out.join(sep)
+    let env = parse_print_env(&String::from_utf8_lossy(&out?));
+    if env.is_none() {
+        eprintln!("could not read the environment of the login shell {shell}");
+    }
+    env
 }
 
 /// KUBECONFIG value when extra files are configured (None = leave as is).
@@ -200,9 +328,9 @@ pub fn kubeconfig_value() -> Option<String> {
         return None;
     }
     let sep = if cfg!(windows) { ";" } else { ":" };
-    let mut files: Vec<String> = match std::env::var("KUBECONFIG") {
-        Ok(v) if !v.is_empty() => v.split(sep).map(|x| x.to_string()).collect(),
-        _ => vec![home().join(".kube/config").display().to_string()],
+    let mut files: Vec<String> = match env_var("KUBECONFIG") {
+        Some(v) => v.split(sep).map(|x| x.to_string()).collect(),
+        None => vec![home().join(".kube/config").display().to_string()],
     };
     for f in &s.extra_kubeconfigs {
         let p = expand(f.trim()).display().to_string();
@@ -213,9 +341,15 @@ pub fn kubeconfig_value() -> Option<String> {
     Some(files.join(sep))
 }
 
-/// Environment every kubectl/helm call gets.
+/// Environment every kubectl/helm call gets: the app's own, plus what the login shell sets
+/// that the app lacks (see `login_env`), then PATH, KUBECONFIG and the proxy.
 pub fn env_pairs() -> Vec<(String, String)> {
-    let mut v = vec![("PATH".to_string(), path_value())];
+    let mut v: Vec<(String, String)> = login_env()
+        .iter()
+        .filter(|(k, _)| k.as_str() != "PATH" && std::env::var_os(k).is_none())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    v.push(("PATH".to_string(), path_value()));
     if let Some(k) = kubeconfig_value() {
         v.push(("KUBECONFIG".into(), k));
     }
@@ -715,6 +849,22 @@ pub fn prepare_for_context(context: String, ctx: eframe::egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn print_env_survives_startup_noise() {
+        let out = format!("Welcome!\n{ENV_START}{{\"PATH\":\"/a:/b\",\"KUBECONFIG\":\"/k\"}}{ENV_END}\nbye\n");
+        let env = parse_print_env(&out).unwrap();
+        assert_eq!(env["PATH"], "/a:/b");
+        assert_eq!(env["KUBECONFIG"], "/k");
+        assert!(parse_print_env("no markers here").is_none());
+    }
+
+    #[test]
+    fn merge_paths_keeps_first_place() {
+        let p = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let merged = merge_paths(&[&p(&["/x"]), &p(&["/brew", "/usr/bin"]), &p(&["/usr/bin", "/x", ""]), &p(&["/brew", "/snap"])]);
+        assert_eq!(merged, p(&["/x", "/brew", "/usr/bin", "/snap"]));
+    }
 
     // kubectl's message from issue #5.
     const REFUSAL: &str = r#"E1106 13:11:22.131045  137607 memcache.go:265] "Unhandled Error" err="couldn't get current server API group list: Get \"https://haproxy.k8s-control.dev.example.com/api?timeout=30s\": getting credentials: exec plugin is configured to use API version client.authentication.k8s.io/v1, plugin returned version client.authentication.k8s.io/v1beta1""#;

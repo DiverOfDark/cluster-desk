@@ -391,7 +391,7 @@ impl App {
             ui.label(RichText::new(b).color(col));
         }
         group(ui, "Kubeconfig files", |ui| {
-            let base = std::env::var("KUBECONFIG").unwrap_or_else(|_| "~/.kube/config".into());
+            let base = settings::env_var("KUBECONFIG").unwrap_or_else(|| "~/.kube/config".into());
             ui.label(RichText::new(format!("Always read: {base}")).color(theme::TEXT_MID));
             let mut remove = None;
             for (i, f) in d.extra_kubeconfigs.iter().enumerate() {

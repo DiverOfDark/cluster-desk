@@ -52,8 +52,9 @@ With downloads turned off it uses the kubectl on your `PATH` or the path you set
 See [Preferences → Kubernetes](preferences.md#kubernetes).
 
 > [!TIP]
-> **Started from a desktop launcher?** Launchers often don't see the `PATH` your shell has, so sign-in
-> plugins like `kubelogin`, `aws` or `gke-gcloud-auth-plugin` may not be found. Add their folders under
+> **Started from a desktop launcher?** Launchers often don't see the `PATH` your shell has. Cluster Desk
+> reads it from your login shell at startup, so `kubectl` and sign-in plugins like `kubelogin`, `aws` or
+> `gke-gcloud-auth-plugin` are found as in a terminal. If one still isn't, add its folder under
 > [Preferences → Authentication](preferences.md#authentication).
 
 ## Updates
